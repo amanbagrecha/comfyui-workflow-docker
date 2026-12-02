@@ -6,29 +6,56 @@
 import argparse
 import os
 import sys
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import boto3
+from botocore.config import Config
+
+CLIENT_CONFIG = Config(retries={"max_attempts": 10, "mode": "standard"})
+_local = threading.local()
 
 
-def list_s3_objects(bucket: str, prefix: str) -> list[str]:
-    s3 = boto3.client("s3")
-    paginator = s3.get_paginator("list_objects_v2")
-    keys = []
+def client():
+    if not hasattr(_local, "s3"):
+        _local.s3 = boto3.session.Session().client("s3", config=CLIENT_CONFIG)
+    return _local.s3
+
+
+def list_s3_objects(bucket: str, prefix: str) -> list[tuple[str, int]]:
+    paginator = client().get_paginator("list_objects_v2")
+    objects = []
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
-            keys.append(obj["Key"])
-    return keys
+            objects.append((obj["Key"], obj["Size"]))
+    return objects
 
 
 def download_file(args_tuple):
-    bucket, key, dest_dir, rank, total = args_tuple
+    bucket, key, size, dest_dir, rank, total = args_tuple
     filename = os.path.basename(key)
     dest_path = os.path.join(dest_dir, filename)
-    s3 = boto3.client("s3")
-    s3.download_file(bucket, key, dest_path)
+    if os.path.isfile(dest_path) and os.path.getsize(dest_path) == size:
+        print(f"[{rank}/{total}] Already present: {filename}")
+        return filename
+    client().download_file(bucket, key, dest_path)
     print(f"[{rank}/{total}] Downloaded: {filename}")
     return filename
+
+
+def run_round(tasks, workers, attempt, attempts):
+    failed = []
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = {executor.submit(download_file, task): task for task in tasks}
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as e:
+                task = futures[future]
+                failed.append(task)
+                print(f"ERROR downloading {task[1]} (attempt {attempt}/{attempts}): {e}")
+    return failed
 
 
 def main():
@@ -52,8 +79,15 @@ def main():
         default=100,
         help="Parallel download workers (default: 50)",
     )
+    parser.add_argument(
+        "--attempts",
+        type=int,
+        default=6,
+        help="Rounds of retries for files that fail to download (default: 6)",
+    )
     args = parser.parse_args()
 
+    missing_total = 0
     for prefix in args.prefix:
         parts = prefix.rstrip("/").split("/")
         if len(parts) >= 2:
@@ -64,27 +98,37 @@ def main():
         os.makedirs(dest_dir, exist_ok=True)
 
         print(f"Listing s3://{args.bucket}/{prefix} ...")
-        keys = list_s3_objects(args.bucket, prefix)
-        print(f"Found {len(keys)} objects")
+        objects = list_s3_objects(args.bucket, prefix)
+        print(f"Found {len(objects)} objects")
 
-        every_nth = keys[:: args.every]
+        every_nth = objects[:: args.every]
         print(f"Downloading every {args.every}th file: {len(every_nth)} files")
 
-        tasks = [
-            (args.bucket, key, dest_dir, i + 1, len(every_nth))
-            for i, key in enumerate(every_nth)
+        pending = [
+            (args.bucket, key, size, dest_dir, i + 1, len(every_nth))
+            for i, (key, size) in enumerate(every_nth)
         ]
+        workers = args.workers
+        for attempt in range(1, args.attempts + 1):
+            pending = run_round(pending, workers, attempt, args.attempts)
+            if not pending:
+                break
+            if attempt < args.attempts:
+                wait = min(60, 10 * attempt)
+                workers = max(1, min(workers, len(pending), 4))
+                print(f"Retrying {len(pending)} failed file(s) in {wait}s with {workers} workers")
+                time.sleep(wait)
 
-        with ThreadPoolExecutor(max_workers=args.workers) as executor:
-            futures = {executor.submit(download_file, task): task for task in tasks}
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except Exception as e:
-                    task = futures[future]
-                    print(f"ERROR downloading {task[1]}: {e}")
-
+        if pending:
+            missing_total += len(pending)
+            print(
+                f"FAILED: {len(pending)} of {len(every_nth)} files could not be downloaded "
+                f"from s3://{args.bucket}/{prefix}"
+            )
         print(f"\nDone. Files saved to {dest_dir}")
+
+    if missing_total:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

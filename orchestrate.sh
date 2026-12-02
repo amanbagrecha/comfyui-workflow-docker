@@ -42,6 +42,7 @@ DOWNLOAD_WORKERS="${DOWNLOAD_WORKERS:-16}"
 IMGS_DIR="/workspace/imgs"
 OUTPUTS_DIR="/workspace/outputs"
 TARS_DIR="/workspace/tars"
+QUARANTINE_ROOT="/workspace/quarantine"
 NATIVE_DATA="$REPO/native_data"
 TMP_DIR="$REPO/tmp/multigpu"
 LOGS_DIR="/workspace/logs/orchestrator"
@@ -462,6 +463,18 @@ for i in "${!PREFIXES[@]}"; do
     log "[$run_name] Normalizing downloaded folder: $downloaded_dir -> $src_dir"
     rm -rf "$src_dir"
     mv "$downloaded_dir" "$src_dir"
+  fi
+
+  quarantine_dir="$QUARANTINE_ROOT/$run_name"
+  quarantine_output=$("$PYTHON_BIN" "$PIPELINE_HELPERS" quarantine-unreadable \
+    --path "$src_dir" --dest "$quarantine_dir" 2>&1)
+  printf '%s\n' "$quarantine_output" | tee -a "$dl_log" "$ORCH_LOG" >/dev/null
+  quarantined=$(printf '%s\n' "$quarantine_output" | sed -n 's/^quarantined=//p' | tail -1)
+  if [[ "${quarantined:-0}" =~ ^[0-9]+$ ]] && [[ "${quarantined:-0}" -gt 0 ]]; then
+    log "[$run_name] Quarantined $quarantined unreadable image(s) to $quarantine_dir"
+    emit_event "$run_name" --event images_quarantined --status warning \
+      --metric quarantined_count="$quarantined" \
+      --path quarantine_dir="$quarantine_dir"
   fi
 
   dl_count=$(ls "$src_dir" 2>/dev/null | wc -l)

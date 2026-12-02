@@ -174,6 +174,34 @@ def assert_image_size(args: argparse.Namespace) -> int:
     return 0
 
 
+def quarantine_unreadable(args: argparse.Namespace) -> int:
+    path = args.path
+    exts = image_exts(include_bmp=args.include_bmp)
+    if not path.exists():
+        raise SystemExit(f"Image path does not exist: {path}")
+
+    images = [
+        p for p in sorted(path.rglob("*")) if p.is_file() and p.suffix.lower() in exts
+    ]
+    bad = []
+    for image_path in images:
+        try:
+            with Image.open(image_path) as img:
+                img.verify()
+        except Exception as exc:
+            bad.append((image_path, f"{type(exc).__name__}: {exc}"))
+
+    if bad:
+        args.dest.mkdir(parents=True, exist_ok=True)
+    for image_path, reason in bad:
+        shutil.move(str(image_path), str(args.dest / image_path.name))
+        print(f"quarantined_file={image_path.name} reason={reason}")
+
+    print(f"checked_images={len(images)}")
+    print(f"quarantined={len(bad)}")
+    return 0
+
+
 def coerce_scalar(value: str):
     lower = value.lower()
     if lower == "true":
@@ -408,6 +436,12 @@ def build_parser() -> argparse.ArgumentParser:
     assert_size_parser.add_argument("--path", type=Path, required=True)
     assert_size_parser.add_argument("--include-bmp", action="store_true")
     assert_size_parser.set_defaults(func=assert_image_size)
+
+    quarantine_parser = subparsers.add_parser("quarantine-unreadable")
+    quarantine_parser.add_argument("--path", type=Path, required=True)
+    quarantine_parser.add_argument("--dest", type=Path, required=True)
+    quarantine_parser.add_argument("--include-bmp", action="store_true")
+    quarantine_parser.set_defaults(func=quarantine_unreadable)
 
     event_parser = subparsers.add_parser("append-event")
     event_parser.add_argument("--file", type=Path, required=True)

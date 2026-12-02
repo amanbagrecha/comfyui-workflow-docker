@@ -174,6 +174,29 @@ def assert_image_size(args: argparse.Namespace) -> int:
     return 0
 
 
+def jpeg_missing_end_marker(image_path: Path) -> bool:
+    if image_path.suffix.lower() not in (".jpg", ".jpeg"):
+        return False
+    with image_path.open("rb") as handle:
+        handle.seek(0, 2)
+        size = handle.tell()
+        handle.seek(max(0, size - 65536))
+        tail = handle.read().rstrip(b"\x00")
+    return not tail.endswith(b"\xff\xd9")
+
+
+def unreadable_reason(image_path: Path) -> str | None:
+    try:
+        with Image.open(image_path) as img:
+            img.verify()
+        if jpeg_missing_end_marker(image_path):
+            with Image.open(image_path) as img:
+                img.load()
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def quarantine_unreadable(args: argparse.Namespace) -> int:
     path = args.path
     exts = image_exts(include_bmp=args.include_bmp)
@@ -185,11 +208,9 @@ def quarantine_unreadable(args: argparse.Namespace) -> int:
     ]
     bad = []
     for image_path in images:
-        try:
-            with Image.open(image_path) as img:
-                img.verify()
-        except Exception as exc:
-            bad.append((image_path, f"{type(exc).__name__}: {exc}"))
+        reason = unreadable_reason(image_path)
+        if reason:
+            bad.append((image_path, reason))
 
     if bad:
         args.dest.mkdir(parents=True, exist_ok=True)

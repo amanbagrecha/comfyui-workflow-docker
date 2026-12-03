@@ -683,7 +683,8 @@ print(sum(1 for r in rows if r['has_sky'].strip().lower()!='true'))")
       --comfy-input-root "$COMFY_INPUT_ROOT" \
       --comfy-output-root "$COMFY_OUTPUT_ROOT" \
       ${OUT_SKY_CSV:+--sky-csv "$OUT_SKY_CSV"} \
-      ${NOSKY_WORKFLOW_JSON:+--nosky-workflow-json "$NOSKY_WORKFLOW_JSON"}
+      ${NOSKY_WORKFLOW_JSON:+--nosky-workflow-json "$NOSKY_WORKFLOW_JSON"} \
+      ${STEAL_ROOT:+--steal-root "$STEAL_ROOT"}
   E_INP=$(date +%s)
   INPAINT_SEC=$((E_INP - S_INP))
 

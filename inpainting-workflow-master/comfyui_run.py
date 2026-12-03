@@ -1,6 +1,8 @@
 import csv
 import json
+import os
 import random
+import shutil
 import time
 import uuid
 from pathlib import Path
@@ -17,6 +19,8 @@ DEFAULT_COMFY_INPUT_ROOT = Path("input")
 DEFAULT_COMFY_OUTPUT_ROOT = Path("output")
 IMAGE_NODE_TYPES = {"LoadImage", "Image Load"}
 MASK_NODE_TYPES = {"LoadImage", "LoadImageMask", "Image Load"}
+STEAL_STALE_S = int(os.environ.get("STEAL_STALE_S", "900"))
+STEAL_POLL_S = 5.0
 SAVE_NODE_SUFFIX_BY_ID = {
     "54": "comfyui_newsky",
     "59": "comfyui_carremoved",
@@ -119,6 +123,13 @@ def timer(func):
     default=DEFAULT_COMFY_OUTPUT_ROOT,
     show_default=True,
 )
+@click.option(
+    "--steal-root",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Shared run directory. When set, GPUs that finish their own frames "
+         "inpaint the remaining frames of slower GPUs in the same run.",
+)
 def main(
     workflow_json: Path,
     input_dir: Path,
@@ -138,6 +149,7 @@ def main(
     timeout_s: int,
     comfy_input_root: Path,
     comfy_output_root: Path,
+    steal_root: Optional[Path],
 ):
     """Batch-run a ComfyUI workflow via HTTP API.
 
@@ -312,9 +324,12 @@ def main(
 
     # Per-image worker
     @timer
-    def _run_one(img_path: Path) -> str:
-        # Select workflow based on sky classification
-        has_sky = sky_map.get(img_path.name, True)
+    def _run_one(img_path: Path, has_sky: Optional[bool] = None, out_dir: Optional[Path] = None) -> str:
+        if has_sky is None:
+            has_sky = sky_map.get(img_path.name, True)
+        out_dir = out_dir or output_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path_value = out_dir.relative_to(comfy_output_root).as_posix() or "."
         if not has_sky and nosky_prompt_template is not None:
             active_template = nosky_prompt_template
             active_save_ids = nosky_save_node_ids
@@ -345,12 +360,12 @@ def main(
         for idx, node_id in enumerate(active_save_ids):
             save_inputs = prompt[node_id].setdefault("inputs", {})
             save_prefix = f"{img_path.stem}_{_save_suffix(node_id, idx)}"
-            save_inputs["output_path"] = output_path_value
+            save_inputs["output_path"] = out_path_value
             save_inputs["filename_prefix"] = save_prefix
             save_inputs["overwrite_mode"] = "prefix_as_filename"
 
             extension = str(save_inputs.get("extension", "jpg")).lstrip(".") or "jpg"
-            expected_outputs.append(output_dir / f"{save_prefix}.{extension}")
+            expected_outputs.append(out_dir / f"{save_prefix}.{extension}")
 
         if all(p.exists() for p in expected_outputs) and not overwrite:
             return f"SKIP {img_path.name} (exists)"
@@ -390,24 +405,200 @@ def main(
         out_names = ", ".join(p.name for p in expected_outputs)
         return f"OK   {img_path.name} -> {out_names}"
 
-    # Run in parallel
-    failures = []
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(_run_one, p): p for p in images}
-        for fut in as_completed(futs):
-            p = futs[fut]
+    def _expected_names(stem: str, has_sky: bool) -> list[str]:
+        if not has_sky and nosky_prompt_template is not None:
+            tmpl, ids = nosky_prompt_template, nosky_save_node_ids
+        else:
+            tmpl, ids = prompt_template, save_node_ids
+        names = []
+        for idx, node_id in enumerate(ids):
+            ext = str(tmpl[node_id].get("inputs", {}).get("extension", "jpg")).lstrip(".") or "jpg"
+            names.append(f"{stem}_{_save_suffix(node_id, idx)}.{ext}")
+        return names
+
+    if steal_root is None:
+        failures = []
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(_run_one, p): p for p in images}
+            for fut in as_completed(futs):
+                p = futs[fut]
+                try:
+                    click.echo(fut.result())
+                except Exception as e:
+                    message = f"FAIL {p.name}: {e}"
+                    click.echo(message, err=True)
+                    failures.append(message)
+
+        if failures:
+            raise click.ClickException(
+                f"{len(failures)} of {len(images)} image(s) failed in ComfyUI stage"
+            )
+        return
+
+    steal_root = steal_root.resolve()
+    claims_dir = steal_root / "claims"
+    peers_dir = steal_root / "peers"
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    peers_dir.mkdir(parents=True, exist_ok=True)
+    session = f"{os.uname().nodename}:{os.getpid()}:{output_dir.name}"
+
+    def _claim(stem: str) -> bool:
+        try:
+            fd = os.open(str(claims_dir / stem), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w") as fh:
+            fh.write(session)
+        return True
+
+    def _release(stem: str) -> None:
+        try:
+            (claims_dir / stem).unlink()
+        except FileNotFoundError:
+            pass
+
+    def _done(stem: str, has_sky: bool, out_dir: Path) -> bool:
+        return all((out_dir / n).exists() for n in _expected_names(stem, has_sky))
+
+    descriptor = {
+        "batch": output_dir.name,
+        "input_dir": str(input_dir),
+        "output_dir": str(output_dir),
+        "sky_csv": str(sky_csv.resolve()) if sky_csv and sky_csv.exists() else "",
+    }
+    tmp_desc = peers_dir / f".{output_dir.name}.json.tmp"
+    tmp_desc.write_text(json.dumps(descriptor), encoding="utf-8")
+    os.replace(tmp_desc, peers_dir / f"{output_dir.name}.json")
+
+    peer_sky_cache: dict[str, dict[str, bool]] = {}
+
+    def _peer_sky(peer: dict) -> dict[str, bool]:
+        key = peer["batch"]
+        if key not in peer_sky_cache:
+            m: dict[str, bool] = {}
+            if peer.get("sky_csv") and Path(peer["sky_csv"]).exists():
+                with open(peer["sky_csv"], newline="") as f:
+                    for row in csv.DictReader(f):
+                        m[row["image_id"]] = row["has_sky"].strip().lower() == "true"
+            peer_sky_cache[key] = m
+        return peer_sky_cache[key]
+
+    def _peer_images(peer: dict) -> list[Path]:
+        d = Path(peer["input_dir"])
+        if not d.is_dir():
+            return []
+        return sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTS)
+
+    def _next_steal() -> Optional[tuple[dict, Path]]:
+        best = None
+        for desc_path in sorted(peers_dir.glob("*.json")):
             try:
-                click.echo(fut.result())
-            except Exception as e:
-                message = f"FAIL {p.name}: {e}"
-                click.echo(message, err=True)
-                failures.append(message)
+                peer = json.loads(desc_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if peer.get("batch") == output_dir.name:
+                continue
+            open_imgs = [p for p in _peer_images(peer) if not (claims_dir / p.stem).exists()]
+            if open_imgs and (best is None or len(open_imgs) > len(best[1])):
+                best = (peer, open_imgs)
+        if best is None:
+            return None
+        peer, open_imgs = best
+        for img in reversed(open_imgs):
+            if _claim(img.stem):
+                return peer, img
+        return _next_steal()
+
+    def _run_stolen(peer: dict, img: Path) -> str:
+        has_sky = _peer_sky(peer).get(img.name, True)
+        peer_out = Path(peer["output_dir"])
+        if _done(img.stem, has_sky, peer_out):
+            return f"SKIP {img.name} (exists in {peer['batch']})"
+        link_dir = comfy_input_root / "_steal" / peer["batch"]
+        link_dir.mkdir(parents=True, exist_ok=True)
+        local = link_dir / img.name
+        if not local.exists():
+            try:
+                os.link(img, local)
+            except OSError:
+                shutil.copy2(img, local)
+        scratch = comfy_output_root / "_steal" / peer["batch"]
+        msg = _run_one(local, has_sky=has_sky, out_dir=scratch)
+        peer_out.mkdir(parents=True, exist_ok=True)
+        for name in _expected_names(img.stem, has_sky):
+            src = scratch / name
+            if src.exists():
+                try:
+                    os.replace(src, peer_out / name)
+                except OSError:
+                    shutil.move(str(src), str(peer_out / name))
+        try:
+            local.unlink()
+        except OSError:
+            pass
+        return f"{msg} [stolen from {peer['batch']}]"
+
+    failures = []
+    delegated: list[Path] = []
+    for img in images:
+        has_sky = sky_map.get(img.name, True)
+        if _done(img.stem, has_sky, output_dir) and not overwrite:
+            _claim(img.stem)
+            click.echo(f"SKIP {img.name} (exists)")
+            continue
+        if not _claim(img.stem):
+            delegated.append(img)
+            continue
+        try:
+            click.echo(_run_one(img))
+        except Exception as e:
+            message = f"FAIL {img.name}: {e}"
+            click.echo(message, err=True)
+            failures.append(message)
+
+    helped = 0
+    while True:
+        task = _next_steal()
+        if task is None:
+            break
+        peer, img = task
+        try:
+            click.echo(_run_stolen(peer, img))
+            helped += 1
+        except Exception as e:
+            click.echo(f"STEAL-FAIL {img.name} from {peer['batch']}: {e}; stopping help", err=True)
+            _release(img.stem)
+            break
+    if helped:
+        click.echo(f"helped other GPUs with {helped} frame(s)")
+
+    while delegated:
+        still = []
+        for img in delegated:
+            has_sky = sky_map.get(img.name, True)
+            if _done(img.stem, has_sky, output_dir):
+                continue
+            claim = claims_dir / img.stem
+            stale = not claim.exists() or (time.time() - claim.stat().st_mtime) > STEAL_STALE_S
+            if stale:
+                _release(img.stem)
+                _claim(img.stem)
+                try:
+                    click.echo(_run_one(img) + " [taken back]")
+                except Exception as e:
+                    message = f"FAIL {img.name}: {e}"
+                    click.echo(message, err=True)
+                    failures.append(message)
+                continue
+            still.append(img)
+        delegated = still
+        if delegated:
+            time.sleep(STEAL_POLL_S)
 
     if failures:
         raise click.ClickException(
             f"{len(failures)} of {len(images)} image(s) failed in ComfyUI stage"
         )
-
 
 if __name__ == "__main__":
     main()

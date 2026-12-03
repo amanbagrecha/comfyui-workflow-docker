@@ -21,6 +21,7 @@ IMAGE_NODE_TYPES = {"LoadImage", "Image Load"}
 MASK_NODE_TYPES = {"LoadImage", "LoadImageMask", "Image Load"}
 STEAL_STALE_S = int(os.environ.get("STEAL_STALE_S", "900"))
 STEAL_POLL_S = 5.0
+FRAME_ATTEMPTS = max(1, int(os.environ.get("COMFY_FRAME_ATTEMPTS", "3")))
 SAVE_NODE_SUFFIX_BY_ID = {
     "54": "comfyui_newsky",
     "59": "comfyui_carremoved",
@@ -386,8 +387,18 @@ def main(
             h.raise_for_status()
             hist = h.json()
             entry = hist.get(prompt_id)
-            if entry and entry.get("status", {}).get("completed"):
+            status = (entry or {}).get("status", {})
+            if status.get("completed"):
                 break
+            if status.get("status_str") == "error":
+                detail = ""
+                for msg in status.get("messages", []):
+                    if isinstance(msg, (list, tuple)) and len(msg) == 2 and msg[0] == "execution_error":
+                        info = msg[1] or {}
+                        detail = f"{info.get('node_type', '')}: {info.get('exception_message', '')}".strip()
+                raise RuntimeError(
+                    f"ComfyUI reported an error for prompt_id={prompt_id} ({img_path.name}): {detail or 'see ComfyUI log'}"
+                )
             if time.time() - t0 > timeout_s:
                 raise TimeoutError(
                     f"Timed out waiting for prompt_id={prompt_id} for {img_path.name}"
@@ -405,6 +416,16 @@ def main(
         out_names = ", ".join(p.name for p in expected_outputs)
         return f"OK   {img_path.name} -> {out_names}"
 
+    def _run_retry(img_path: Path, **kwargs) -> str:
+        for attempt in range(1, FRAME_ATTEMPTS + 1):
+            try:
+                return _run_one(img_path, **kwargs)
+            except Exception as e:
+                if attempt == FRAME_ATTEMPTS:
+                    raise
+                click.echo(f"RETRY {img_path.name} (attempt {attempt} of {FRAME_ATTEMPTS} failed: {e})", err=True)
+                time.sleep(5 * attempt)
+
     def _expected_names(stem: str, has_sky: bool) -> list[str]:
         if not has_sky and nosky_prompt_template is not None:
             tmpl, ids = nosky_prompt_template, nosky_save_node_ids
@@ -419,7 +440,7 @@ def main(
     if steal_root is None:
         failures = []
         with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(_run_one, p): p for p in images}
+            futs = {ex.submit(_run_retry, p): p for p in images}
             for fut in as_completed(futs):
                 p = futs[fut]
                 try:
@@ -471,6 +492,7 @@ def main(
     os.replace(tmp_desc, peers_dir / f"{output_dir.name}.json")
 
     peer_sky_cache: dict[str, dict[str, bool]] = {}
+    steal_failed: set[str] = set()
 
     def _peer_sky(peer: dict) -> dict[str, bool]:
         key = peer["batch"]
@@ -498,7 +520,10 @@ def main(
                 continue
             if peer.get("batch") == output_dir.name:
                 continue
-            open_imgs = [p for p in _peer_images(peer) if not (claims_dir / p.stem).exists()]
+            open_imgs = [
+                p for p in _peer_images(peer)
+                if p.stem not in steal_failed and not (claims_dir / p.stem).exists()
+            ]
             if open_imgs and (best is None or len(open_imgs) > len(best[1])):
                 best = (peer, open_imgs)
         if best is None:
@@ -550,7 +575,7 @@ def main(
             delegated.append(img)
             continue
         try:
-            click.echo(_run_one(img))
+            click.echo(_run_retry(img))
         except Exception as e:
             message = f"FAIL {img.name}: {e}"
             click.echo(message, err=True)
@@ -566,9 +591,12 @@ def main(
             click.echo(_run_stolen(peer, img))
             helped += 1
         except Exception as e:
-            click.echo(f"STEAL-FAIL {img.name} from {peer['batch']}: {e}; stopping help", err=True)
+            steal_failed.add(img.stem)
             _release(img.stem)
-            break
+            if len(steal_failed) >= FRAME_ATTEMPTS:
+                click.echo(f"STEAL-FAIL {img.name} from {peer['batch']}: {e}; stopping help", err=True)
+                break
+            click.echo(f"STEAL-FAIL {img.name} from {peer['batch']}: {e}; left to its owner", err=True)
     if helped:
         click.echo(f"helped other GPUs with {helped} frame(s)")
 
@@ -584,7 +612,7 @@ def main(
                 _release(img.stem)
                 _claim(img.stem)
                 try:
-                    click.echo(_run_one(img) + " [taken back]")
+                    click.echo(_run_retry(img) + " [taken back]")
                 except Exception as e:
                     message = f"FAIL {img.name}: {e}"
                     click.echo(message, err=True)

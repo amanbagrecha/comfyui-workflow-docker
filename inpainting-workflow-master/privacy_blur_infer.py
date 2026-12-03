@@ -251,6 +251,7 @@ def write_image(
 
 
 OOM_RETRIES = 3
+PROJECT_CHUNK = 8
 
 
 def _process_chunk(packed: dict) -> tuple[list, list]:
@@ -367,29 +368,60 @@ def _process_chunk(packed: dict) -> tuple[list, list]:
 
             if all_dets:
                 t = time.perf_counter()
-                n = len(all_dets)
-                mask_cube: Dict[str, torch.Tensor] = {
-                    name: torch.zeros(
-                        (n, packed["det_face_w"], packed["det_face_w"]),
-                        dtype=torch.float32,
-                        device=p360_device,
+                mask_t = None
+                for chunk_start in range(0, len(all_dets), PROJECT_CHUNK):
+                    part = all_dets[chunk_start:chunk_start + PROJECT_CHUNK]
+                    mask_cube: Dict[str, torch.Tensor] = {
+                        name: torch.zeros(
+                            (len(part), packed["det_face_w"], packed["det_face_w"]),
+                            dtype=torch.float32,
+                            device=p360_device,
+                        )
+                        for name in ALL_FACES
+                    }
+                    for idx, (face_name, x1, y1, x2, y2, _conf, _typ) in enumerate(part):
+                        mask_cube[face_name][idx, y1:y2, x1:x2] = 1.0
+
+                    projected = p360.c2e(
+                        mask_cube,
+                        h=pano_h,
+                        w=pano_w,
+                        mode="bilinear",
+                        cube_format="dict",
+                        channels_first=True,
                     )
-                    for name in ALL_FACES
-                }
-                for idx, (face_name, x1, y1, x2, y2, _conf, _typ) in enumerate(all_dets):
-                    mask_cube[face_name][idx, y1:y2, x1:x2] = 1.0
+                    del mask_cube
 
-                projected = p360.c2e(
-                    mask_cube,
-                    h=pano_h,
-                    w=pano_w,
-                    mode="bilinear",
-                    cube_format="dict",
-                    channels_first=True,
-                )
-                del mask_cube
+                    part_max = projected.max(dim=0).values
+                    mask_t = part_max if mask_t is None else torch.maximum(mask_t, part_max)
+                    del part_max
 
-                mask_t = projected.max(dim=0).values
+                    if annotated_pano is not None:
+                        for idx, (_face_name, _x1, _y1, _x2, _y2, conf, typ) in enumerate(part):
+                            single_mask = projected[idx].detach().cpu().numpy()
+                            bw = (single_mask >= packed["mask_threshold"]).astype(np.uint8)
+                            contours, _ = cv2.findContours(
+                                bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                            )
+                            contours = [
+                                c
+                                for c in contours
+                                if cv2.contourArea(c) >= packed["min_contour_area"]
+                            ]
+                            if not contours:
+                                continue
+                            color = (24, 180, 24) if typ == "F" else (0, 0, 255)
+                            cv2.drawContours(annotated_pano, contours, -1, color, 2)
+                            main_contour = max(contours, key=cv2.contourArea)
+                            m = cv2.moments(main_contour)
+                            if m["m00"] > 0:
+                                cx = int(m["m10"] / m["m00"])
+                                cy = int(m["m01"] / m["m00"])
+                            else:
+                                cx, cy = map(int, main_contour[0][0])
+                            draw_label(annotated_pano, f"{typ} {conf:.2f}", cx, cy, color)
+                    del projected
+
                 mask = np.clip(mask_t.detach().cpu().numpy(), 0.0, 1.0)
                 del mask_t
                 if packed["mask_threshold"] > 0:
@@ -398,34 +430,6 @@ def _process_chunk(packed: dict) -> tuple[list, list]:
                     mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=packed["mask_feather"])
                     mask = np.clip(mask, 0.0, 1.0)
 
-                if annotated_pano is not None:
-                    for idx, (_face_name, _x1, _y1, _x2, _y2, conf, typ) in enumerate(
-                        all_dets
-                    ):
-                        single_mask = projected[idx].detach().cpu().numpy()
-                        bw = (single_mask >= packed["mask_threshold"]).astype(np.uint8)
-                        contours, _ = cv2.findContours(
-                            bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                        )
-                        contours = [
-                            c
-                            for c in contours
-                            if cv2.contourArea(c) >= packed["min_contour_area"]
-                        ]
-                        if not contours:
-                            continue
-                        color = (24, 180, 24) if typ == "F" else (0, 0, 255)
-                        cv2.drawContours(annotated_pano, contours, -1, color, 2)
-                        main_contour = max(contours, key=cv2.contourArea)
-                        m = cv2.moments(main_contour)
-                        if m["m00"] > 0:
-                            cx = int(m["m10"] / m["m00"])
-                            cy = int(m["m01"] / m["m00"])
-                        else:
-                            cx, cy = map(int, main_contour[0][0])
-                        draw_label(annotated_pano, f"{typ} {conf:.2f}", cx, cy, color)
-
-                del projected
                 t_project = time.perf_counter() - t
 
                 t = time.perf_counter()

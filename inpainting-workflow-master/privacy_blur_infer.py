@@ -5,10 +5,13 @@ import argparse
 import csv
 import gc
 import multiprocessing
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import cv2
 import numpy as np
@@ -247,6 +250,9 @@ def write_image(
     )
 
 
+OOM_RETRIES = 3
+
+
 def _process_chunk(packed: dict) -> tuple[list, list]:
     """Worker function run in a subprocess. Loads models and processes image_paths."""
     image_paths = [Path(p) for p in packed["image_paths"]]
@@ -288,233 +294,256 @@ def _process_chunk(packed: dict) -> tuple[list, list]:
     if output_ext == "jpeg":
         output_ext = "jpg"
 
-    for image_path in image_paths:
-        t0 = time.perf_counter()
-        blur_path = output_dir / f"{image_path.stem}.{output_ext}"
-        annot_path = output_dir / f"{image_path.stem}_annot.{output_ext}"
-        if (
-            blur_path.exists()
-            and (packed["output_mode"] == "blur_only" or annot_path.exists())
-            and not packed["overwrite"]
-        ):
-            continue
+    pending = [(path, 0) for path in image_paths]
+    while pending:
+        image_path, attempt = pending.pop(0)
+        try:
+            t0 = time.perf_counter()
+            blur_path = output_dir / f"{image_path.stem}.{output_ext}"
+            annot_path = output_dir / f"{image_path.stem}_annot.{output_ext}"
+            if (
+                blur_path.exists()
+                and (packed["output_mode"] == "blur_only" or annot_path.exists())
+                and not packed["overwrite"]
+            ):
+                continue
 
-        t = time.perf_counter()
-        pano = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-        t_read = time.perf_counter() - t
-        if pano is None:
-            print(f"skip unreadable: {image_path.name}", flush=True)
-            continue
-
-        pano_h, pano_w = pano.shape[:2]
-
-        t = time.perf_counter()
-        pano_t = bgr_to_tensor(pano, device=p360_device)
-        cube_dict = p360.e2c(
-            pano_t,
-            face_w=packed["det_face_w"],
-            mode="bilinear",
-            cube_format="dict",
-            channels_first=True,
-        )
-        del pano_t
-        t_e2c = time.perf_counter() - t
-
-        all_dets: List[Tuple[str, int, int, int, int, float, str]] = []
-        image_face_count = 0
-        image_lp_count = 0
-
-        t = time.perf_counter()
-        for face_name in SIDE_FACES:
-            face_bgr = tensor_to_bgr(cube_dict[face_name])
-            face_boxes = detect_faces_ultralytics(
-                detector=face_detector,
-                image_bgr=face_bgr,
-                conf=packed["face_conf"],
-                iou=packed["face_iou"],
-                imgsz=packed["face_imgsz"],
-                device=face_device,
-            )
-            image_face_count += len(face_boxes)
-            for x1, y1, x2, y2, conf in face_boxes:
-                all_dets.append((face_name, x1, y1, x2, y2, conf, "F"))
-        t_detect_face = time.perf_counter() - t
-
-        t = time.perf_counter()
-        for face_name in SIDE_FACES:
-            face_bgr = tensor_to_bgr(cube_dict[face_name])
-            lp_boxes = detect_lp_open_image(detector=lp_detector, image_bgr=face_bgr)
-            image_lp_count += len(lp_boxes)
-            for x1, y1, x2, y2, conf in lp_boxes:
-                all_dets.append((face_name, x1, y1, x2, y2, conf, "LP"))
-        t_detect_lp = time.perf_counter() - t
-
-        # cube_dict no longer needed after detection; free it before mask projection.
-        del cube_dict
-
-        annotated_pano = pano.copy() if packed["output_mode"] == "both" else None
-        t_project = 0.0
-        t_blur = 0.0
-
-        if all_dets:
             t = time.perf_counter()
-            n = len(all_dets)
-            mask_cube: Dict[str, torch.Tensor] = {
-                name: torch.zeros(
-                    (n, packed["det_face_w"], packed["det_face_w"]),
-                    dtype=torch.float32,
-                    device=p360_device,
-                )
-                for name in ALL_FACES
-            }
-            for idx, (face_name, x1, y1, x2, y2, _conf, _typ) in enumerate(all_dets):
-                mask_cube[face_name][idx, y1:y2, x1:x2] = 1.0
+            pano = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+            t_read = time.perf_counter() - t
+            if pano is None:
+                print(f"skip unreadable: {image_path.name}", flush=True)
+                continue
 
-            projected = p360.c2e(
-                mask_cube,
-                h=pano_h,
-                w=pano_w,
+            pano_h, pano_w = pano.shape[:2]
+
+            t = time.perf_counter()
+            pano_t = bgr_to_tensor(pano, device=p360_device)
+            cube_dict = p360.e2c(
+                pano_t,
+                face_w=packed["det_face_w"],
                 mode="bilinear",
                 cube_format="dict",
                 channels_first=True,
             )
-            del mask_cube
+            del pano_t
+            t_e2c = time.perf_counter() - t
 
-            mask_t = projected.max(dim=0).values
-            mask = np.clip(mask_t.detach().cpu().numpy(), 0.0, 1.0)
-            del mask_t
-            if packed["mask_threshold"] > 0:
-                mask = (mask >= packed["mask_threshold"]).astype(np.float32)
-            if packed["mask_feather"] > 0:
-                mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=packed["mask_feather"])
-                mask = np.clip(mask, 0.0, 1.0)
-
-            if annotated_pano is not None:
-                for idx, (_face_name, _x1, _y1, _x2, _y2, conf, typ) in enumerate(
-                    all_dets
-                ):
-                    single_mask = projected[idx].detach().cpu().numpy()
-                    bw = (single_mask >= packed["mask_threshold"]).astype(np.uint8)
-                    contours, _ = cv2.findContours(
-                        bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-                    )
-                    contours = [
-                        c
-                        for c in contours
-                        if cv2.contourArea(c) >= packed["min_contour_area"]
-                    ]
-                    if not contours:
-                        continue
-                    color = (24, 180, 24) if typ == "F" else (0, 0, 255)
-                    cv2.drawContours(annotated_pano, contours, -1, color, 2)
-                    main_contour = max(contours, key=cv2.contourArea)
-                    m = cv2.moments(main_contour)
-                    if m["m00"] > 0:
-                        cx = int(m["m10"] / m["m00"])
-                        cy = int(m["m01"] / m["m00"])
-                    else:
-                        cx, cy = map(int, main_contour[0][0])
-                    draw_label(annotated_pano, f"{typ} {conf:.2f}", cx, cy, color)
-
-            del projected
-            t_project = time.perf_counter() - t
+            all_dets: List[Tuple[str, int, int, int, int, float, str]] = []
+            image_face_count = 0
+            image_lp_count = 0
 
             t = time.perf_counter()
-            if packed["blur_scope"] == "roi":
-                out_blur = apply_roi_blur_bgr(
-                    image_bgr_u8=pano,
-                    mask_f32=mask,
-                    sigma=packed["blur_sigma"],
-                    blur_backend=blur_backend,
-                    device=p360_device,
-                    dtype=blur_dtype,
-                    roi_pad=packed["roi_pad"],
-                    roi_min_area=packed["roi_min_area"],
-                    roi_mask_threshold=packed["roi_mask_threshold"],
-                    kernel_x=blur_kernel_x,
-                    kernel_y=blur_kernel_y,
-                    blur_pad=blur_pad,
+            for face_name in SIDE_FACES:
+                face_bgr = tensor_to_bgr(cube_dict[face_name])
+                face_boxes = detect_faces_ultralytics(
+                    detector=face_detector,
+                    image_bgr=face_bgr,
+                    conf=packed["face_conf"],
+                    iou=packed["face_iou"],
+                    imgsz=packed["face_imgsz"],
+                    device=face_device,
                 )
-            else:
-                if blur_backend == "gpu":
-                    blurred = gaussian_blur_gpu_bgr(
+                image_face_count += len(face_boxes)
+                for x1, y1, x2, y2, conf in face_boxes:
+                    all_dets.append((face_name, x1, y1, x2, y2, conf, "F"))
+            t_detect_face = time.perf_counter() - t
+
+            t = time.perf_counter()
+            for face_name in SIDE_FACES:
+                face_bgr = tensor_to_bgr(cube_dict[face_name])
+                lp_boxes = detect_lp_open_image(detector=lp_detector, image_bgr=face_bgr)
+                image_lp_count += len(lp_boxes)
+                for x1, y1, x2, y2, conf in lp_boxes:
+                    all_dets.append((face_name, x1, y1, x2, y2, conf, "LP"))
+            t_detect_lp = time.perf_counter() - t
+
+            # cube_dict no longer needed after detection; free it before mask projection.
+            del cube_dict
+
+            annotated_pano = pano.copy() if packed["output_mode"] == "both" else None
+            t_project = 0.0
+            t_blur = 0.0
+
+            if all_dets:
+                t = time.perf_counter()
+                n = len(all_dets)
+                mask_cube: Dict[str, torch.Tensor] = {
+                    name: torch.zeros(
+                        (n, packed["det_face_w"], packed["det_face_w"]),
+                        dtype=torch.float32,
+                        device=p360_device,
+                    )
+                    for name in ALL_FACES
+                }
+                for idx, (face_name, x1, y1, x2, y2, _conf, _typ) in enumerate(all_dets):
+                    mask_cube[face_name][idx, y1:y2, x1:x2] = 1.0
+
+                projected = p360.c2e(
+                    mask_cube,
+                    h=pano_h,
+                    w=pano_w,
+                    mode="bilinear",
+                    cube_format="dict",
+                    channels_first=True,
+                )
+                del mask_cube
+
+                mask_t = projected.max(dim=0).values
+                mask = np.clip(mask_t.detach().cpu().numpy(), 0.0, 1.0)
+                del mask_t
+                if packed["mask_threshold"] > 0:
+                    mask = (mask >= packed["mask_threshold"]).astype(np.float32)
+                if packed["mask_feather"] > 0:
+                    mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=packed["mask_feather"])
+                    mask = np.clip(mask, 0.0, 1.0)
+
+                if annotated_pano is not None:
+                    for idx, (_face_name, _x1, _y1, _x2, _y2, conf, typ) in enumerate(
+                        all_dets
+                    ):
+                        single_mask = projected[idx].detach().cpu().numpy()
+                        bw = (single_mask >= packed["mask_threshold"]).astype(np.uint8)
+                        contours, _ = cv2.findContours(
+                            bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+                        )
+                        contours = [
+                            c
+                            for c in contours
+                            if cv2.contourArea(c) >= packed["min_contour_area"]
+                        ]
+                        if not contours:
+                            continue
+                        color = (24, 180, 24) if typ == "F" else (0, 0, 255)
+                        cv2.drawContours(annotated_pano, contours, -1, color, 2)
+                        main_contour = max(contours, key=cv2.contourArea)
+                        m = cv2.moments(main_contour)
+                        if m["m00"] > 0:
+                            cx = int(m["m10"] / m["m00"])
+                            cy = int(m["m01"] / m["m00"])
+                        else:
+                            cx, cy = map(int, main_contour[0][0])
+                        draw_label(annotated_pano, f"{typ} {conf:.2f}", cx, cy, color)
+
+                del projected
+                t_project = time.perf_counter() - t
+
+                t = time.perf_counter()
+                if packed["blur_scope"] == "roi":
+                    out_blur = apply_roi_blur_bgr(
                         image_bgr_u8=pano,
+                        mask_f32=mask,
+                        sigma=packed["blur_sigma"],
+                        blur_backend=blur_backend,
                         device=p360_device,
                         dtype=blur_dtype,
+                        roi_pad=packed["roi_pad"],
+                        roi_min_area=packed["roi_min_area"],
+                        roi_mask_threshold=packed["roi_mask_threshold"],
                         kernel_x=blur_kernel_x,
                         kernel_y=blur_kernel_y,
-                        pad=blur_pad,
+                        blur_pad=blur_pad,
                     )
                 else:
-                    blurred = cv2.GaussianBlur(
-                        pano, (0, 0), sigmaX=packed["blur_sigma"]
+                    if blur_backend == "gpu":
+                        blurred = gaussian_blur_gpu_bgr(
+                            image_bgr_u8=pano,
+                            device=p360_device,
+                            dtype=blur_dtype,
+                            kernel_x=blur_kernel_x,
+                            kernel_y=blur_kernel_y,
+                            pad=blur_pad,
+                        )
+                    else:
+                        blurred = cv2.GaussianBlur(
+                            pano, (0, 0), sigmaX=packed["blur_sigma"]
+                        )
+                    mask3 = mask[..., None]
+                    out_blur = (pano.astype(np.float32) * (1.0 - mask3)) + (
+                        blurred.astype(np.float32) * mask3
                     )
-                mask3 = mask[..., None]
-                out_blur = (pano.astype(np.float32) * (1.0 - mask3)) + (
-                    blurred.astype(np.float32) * mask3
-                )
-                out_blur = np.clip(out_blur, 0, 255).astype(np.uint8)
-            t_blur = time.perf_counter() - t
-        else:
-            out_blur = pano
+                    out_blur = np.clip(out_blur, 0, 255).astype(np.uint8)
+                t_blur = time.perf_counter() - t
+            else:
+                out_blur = pano
 
-        # Release GPU allocator cache after every image to prevent fragmentation
-        # accumulating over hundreds of sequential images within one worker.
-        if p360_device.type == "cuda":
-            torch.cuda.empty_cache()
-        gc.collect()
+            # Release GPU allocator cache after every image to prevent fragmentation
+            # accumulating over hundreds of sequential images within one worker.
+            if p360_device.type == "cuda":
+                torch.cuda.empty_cache()
+            gc.collect()
 
-        t = time.perf_counter()
-        if not write_image(
-            blur_path,
-            out_blur,
-            jpg_quality=packed["jpg_quality"],
-            webp_quality=packed["webp_quality"],
-        ):
-            print(f"failed write: {blur_path}", flush=True)
-            continue
-        if annotated_pano is not None:
+            t = time.perf_counter()
             if not write_image(
-                annot_path,
-                annotated_pano,
+                blur_path,
+                out_blur,
                 jpg_quality=packed["jpg_quality"],
                 webp_quality=packed["webp_quality"],
             ):
-                print(f"failed write: {annot_path}", flush=True)
+                print(f"failed write: {blur_path}", flush=True)
                 continue
-        t_write = time.perf_counter() - t
+            if annotated_pano is not None:
+                if not write_image(
+                    annot_path,
+                    annotated_pano,
+                    jpg_quality=packed["jpg_quality"],
+                    webp_quality=packed["webp_quality"],
+                ):
+                    print(f"failed write: {annot_path}", flush=True)
+                    continue
+            t_write = time.perf_counter() - t
 
-        elapsed = time.perf_counter() - t0
-        print(
-            f"[w{packed['worker_id']}] ok {image_path.name} face={image_face_count} lp={image_lp_count} sec={elapsed:.2f}",
-            flush=True,
-        )
-        rows_summary.append(
-            [
-                image_path.name,
-                str(image_face_count),
-                str(image_lp_count),
-                str(image_face_count + image_lp_count),
-                f"{elapsed:.6f}",
-                str(blur_path),
-                str(annot_path) if annotated_pano is not None else "",
-            ]
-        )
-        rows_profile.append(
-            [
-                image_path.name,
-                f"{t_read:.6f}",
-                f"{t_e2c:.6f}",
-                f"{t_detect_face:.6f}",
-                f"{t_detect_lp:.6f}",
-                f"{t_project:.6f}",
-                f"{t_blur:.6f}",
-                f"{t_write:.6f}",
-                f"{elapsed:.6f}",
-            ]
-        )
+            elapsed = time.perf_counter() - t0
+            print(
+                f"[w{packed['worker_id']}] ok {image_path.name} face={image_face_count} lp={image_lp_count} sec={elapsed:.2f}",
+                flush=True,
+            )
+            rows_summary.append(
+                [
+                    image_path.name,
+                    str(image_face_count),
+                    str(image_lp_count),
+                    str(image_face_count + image_lp_count),
+                    f"{elapsed:.6f}",
+                    str(blur_path),
+                    str(annot_path) if annotated_pano is not None else "",
+                ]
+            )
+            rows_profile.append(
+                [
+                    image_path.name,
+                    f"{t_read:.6f}",
+                    f"{t_e2c:.6f}",
+                    f"{t_detect_face:.6f}",
+                    f"{t_detect_lp:.6f}",
+                    f"{t_project:.6f}",
+                    f"{t_blur:.6f}",
+                    f"{t_write:.6f}",
+                    f"{elapsed:.6f}",
+                ]
+            )
+        except torch.cuda.OutOfMemoryError as exc:
+            torch.cuda.empty_cache()
+            gc.collect()
+            if attempt < OOM_RETRIES:
+                print(
+                    f"[w{packed['worker_id']}] out of memory on {image_path.name}, retry {attempt + 1}/{OOM_RETRIES}",
+                    flush=True,
+                )
+                pending.append((image_path, attempt + 1))
+            else:
+                print(f"[w{packed['worker_id']}] giving up on {image_path.name}: {exc}", flush=True)
 
     return rows_summary, rows_profile
+
+
+def blur_output_done(image_path: Path, args: argparse.Namespace) -> bool:
+    ext = str(args.output_ext).lower().lstrip(".")
+    if ext == "jpeg":
+        ext = "jpg"
+    blur_path = args.output_dir / f"{image_path.stem}.{ext}"
+    annot_path = args.output_dir / f"{image_path.stem}_annot.{ext}"
+    return blur_path.exists() and (args.output_mode == "blur_only" or annot_path.exists())
 
 
 def main() -> None:
@@ -665,7 +694,17 @@ def main() -> None:
                     rows_summary.extend(rs)
                     rows_profile.extend(rp)
                 except Exception as exc:
-                    raise SystemExit(f"worker {wid} failed: {exc}") from exc
+                    print(f"worker {wid} failed: {exc}", flush=True)
+
+    missing = [str(p) for p in images if not blur_output_done(p, args)]
+    if missing:
+        print(f"blurring {len(missing)} remaining image(s) in a single process", flush=True)
+        rs, rp = _process_chunk({**params, "image_paths": missing, "worker_id": len(work_items)})
+        rows_summary.extend(rs)
+        rows_profile.extend(rp)
+        missing = [p for p in missing if not blur_output_done(Path(p), args) and cv2.imread(p) is not None]
+        if missing:
+            raise SystemExit(f"{len(missing)} image(s) could not be blurred, first: {Path(missing[0]).name}")
 
     rows_summary.sort(key=lambda r: r[0])
     rows_profile.sort(key=lambda r: r[0])

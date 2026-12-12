@@ -38,6 +38,7 @@ EVERY_NTH="${EVERY_NTH:-3}"
 FORCE_REPROCESS="${FORCE_REPROCESS:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 DOWNLOAD_WORKERS="${DOWNLOAD_WORKERS:-16}"
+DOWNLOAD_MAX_MISSING="${DOWNLOAD_MAX_MISSING:-5}"
 
 IMGS_DIR="/workspace/imgs"
 OUTPUTS_DIR="/workspace/outputs"
@@ -269,6 +270,7 @@ download_prefix() {
     --dest "$(dirname "$dest_dir")" \
     --every "$EVERY_NTH" \
     --workers "$DOWNLOAD_WORKERS" \
+    --max-missing "$DOWNLOAD_MAX_MISSING" \
     2>&1 | tee "$log_file"
 
   return ${PIPESTATUS[0]}

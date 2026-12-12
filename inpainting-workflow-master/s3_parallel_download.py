@@ -85,6 +85,12 @@ def main():
         default=6,
         help="Rounds of retries for files that fail to download (default: 6)",
     )
+    parser.add_argument(
+        "--max-missing",
+        type=int,
+        default=0,
+        help="Files per prefix allowed to stay undownloadable; they are skipped and listed in <dest>.missing_sources.txt (default: 0)",
+    )
     args = parser.parse_args()
 
     missing_total = 0
@@ -120,11 +126,23 @@ def main():
                 time.sleep(wait)
 
         if pending:
-            missing_total += len(pending)
-            print(
-                f"FAILED: {len(pending)} of {len(every_nth)} files could not be downloaded "
-                f"from s3://{args.bucket}/{prefix}"
-            )
+            for task in pending:
+                partial = os.path.join(dest_dir, os.path.basename(task[1]))
+                if os.path.isfile(partial) and os.path.getsize(partial) != task[2]:
+                    os.remove(partial)
+            if len(pending) <= args.max_missing:
+                with open(dest_dir.rstrip("/") + ".missing_sources.txt", "w") as fh:
+                    fh.writelines(f"s3://{args.bucket}/{task[1]}\n" for task in pending)
+                print(
+                    f"SKIPPED: {len(pending)} of {len(every_nth)} files could not be downloaded "
+                    f"from s3://{args.bucket}/{prefix} (within --max-missing {args.max_missing})"
+                )
+            else:
+                missing_total += len(pending)
+                print(
+                    f"FAILED: {len(pending)} of {len(every_nth)} files could not be downloaded "
+                    f"from s3://{args.bucket}/{prefix}"
+                )
         print(f"\nDone. Files saved to {dest_dir}")
 
     if missing_total:
